@@ -1,3 +1,4 @@
+use rand::Rng;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -9,7 +10,11 @@ const KEY_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../.config/ssefs");
 const KEY_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../.config/ssefs/master.key");
 const KEY_SIZE: usize = 32;
 
+const FSPVD_KEY_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../.config/ssefs/fspvd.key");
+const FSPVD_KEY_SIZE: usize = 64;
+
 static MASTER_KEY: OnceLock<[u8; KEY_SIZE]> = OnceLock::new();
+static FSPVD_KEYS: OnceLock<[u8; FSPVD_KEY_SIZE]> = OnceLock::new();
 
 /// マスター鍵を初期化する。
 /// 既存の鍵ファイルがあれば読み込み、なければ生成して保存する。
@@ -18,6 +23,12 @@ pub fn init() -> Result<(), Box<dyn std::error::Error>> {
     MASTER_KEY
         .set(key)
         .map_err(|_| "Master key already initialized".to_string())?;
+
+    let fspvd_keys = load_or_create_fspvd_keys()?;
+    FSPVD_KEYS
+        .set(fspvd_keys)
+        .map_err(|_| "FSPVD keys already initialized".to_string())?;
+
     Ok(())
 }
 
@@ -26,6 +37,99 @@ pub fn get_key() -> &'static [u8; KEY_SIZE] {
     MASTER_KEY
         .get()
         .expect("Master key not initialized. Call key_manager::init() first.")
+}
+
+/// 初期化済みの FSPVD 鍵 (Ks || Kt) を取得する。
+pub fn get_fspvd_keys() -> (&'static [u8; KEY_SIZE], &'static [u8; KEY_SIZE]) {
+    let keys = FSPVD_KEYS
+        .get()
+        .expect("FSPVD keys not initialized. Call key_manager::init() first.");
+    let (ks, kt) = keys.split_at(KEY_SIZE);
+    let ks_arr: &[u8; KEY_SIZE] = ks.try_into().unwrap();
+    let kt_arr: &[u8; KEY_SIZE] = kt.try_into().unwrap();
+    (ks_arr, kt_arr)
+}
+
+fn load_or_create_fspvd_keys() -> Result<[u8; FSPVD_KEY_SIZE], Box<dyn std::error::Error>> {
+    let key_path = Path::new(FSPVD_KEY_FILE);
+
+    if key_path.exists() {
+        load_fspvd_keys(key_path)
+    } else {
+        create_fspvd_keys(key_path)
+    }
+}
+
+fn load_fspvd_keys(path: &Path) -> Result<[u8; FSPVD_KEY_SIZE], Box<dyn std::error::Error>> {
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("Failed to open fspvd.key: {}", e))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let metadata = file
+            .metadata()
+            .map_err(|e| format!("Failed to get metadata: {}", e))?;
+        let permissions = metadata.permissions();
+        let mode = permissions.mode() & 0o777;
+
+        if mode != 0o600 {
+            return Err(format!(
+                "Insecure permissions on fspvd.key: {:o} (expected 600)",
+                mode
+            )
+            .into());
+        }
+    }
+
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)
+        .map_err(|e| format!("Failed to read fspvd.key: {}", e))?;
+
+    if contents.len() != FSPVD_KEY_SIZE {
+        return Err(format!(
+            "Invalid FSPVD key length: {} bytes (expected {})",
+            contents.len(),
+            FSPVD_KEY_SIZE
+        )
+        .into());
+    }
+
+    let mut keys = [0u8; FSPVD_KEY_SIZE];
+    keys.copy_from_slice(&contents);
+    Ok(keys)
+}
+
+fn create_fspvd_keys(path: &Path) -> Result<[u8; FSPVD_KEY_SIZE], Box<dyn std::error::Error>> {
+    let dir = Path::new(KEY_DIR);
+    if !dir.exists() {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed to create directory {}: {}", KEY_DIR, e))?;
+    }
+
+    let mut keys = [0u8; FSPVD_KEY_SIZE];
+    rand::thread_rng().fill(&mut keys);
+
+    let mut file = fs::File::create(path)
+        .map_err(|e| format!("Failed to create fspvd.key: {}", e))?;
+
+    file.write_all(&keys)
+        .map_err(|e| format!("Failed to write fspvd.key: {}", e))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut permissions = fs::metadata(path)
+            .map_err(|e| format!("Failed to get metadata: {}", e))?
+            .permissions();
+        permissions.set_mode(0o600);
+        fs::set_permissions(path, permissions)
+            .map_err(|e| format!("Failed to set permissions: {}", e))?;
+    }
+
+    Ok(keys)
 }
 
 fn load_or_create() -> Result<[u8; KEY_SIZE], Box<dyn std::error::Error>> {

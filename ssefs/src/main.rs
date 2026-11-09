@@ -16,6 +16,7 @@ mod server_api;
 mod myfs;
 mod key_manager;
 mod keyword_state;
+mod verif;
 
 #[cfg(test)]
 mod forward_privacy_test;
@@ -113,6 +114,12 @@ fn main() {
     // マスター鍵を初期化（.config/ssefs/master.key から読み込み or 生成）
     if let Err(e) = key_manager::init() {
         eprintln!("Failed to initialize master key: {}", e);
+        std::process::exit(1);
+    }
+
+    // BLS 鍵を初期化（.config/ssefs/bls_secret.key / bls_public.key）
+    if let Err(e) = verif::keys::init() {
+        eprintln!("Failed to initialize BLS keys: {}", e);
         std::process::exit(1);
     }
 

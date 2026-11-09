@@ -16,6 +16,8 @@ use crate::server_api;
 use crate::keyword_state::{DirMap, KeywordState};
 use crate::key_manager;
 
+use crate::verif::{params,verify, keys, sign};
+
 const TTL: Duration = Duration::from_secs(60);
 
 pub struct MyFS {
@@ -89,10 +91,66 @@ impl MyFS {
         let dk = crypto::derive_dk(master_key, &keyword_id);
         client_crypto_ms += crypto_start.elapsed().as_secs_f64() * 1000.0;
 
-        let (result, http_ms) = match server_api::search(&state.latest_st, &hex::encode(dk), state.counter as u64) {
+        let (ks, kt) = key_manager::get_fspvd_keys();
+        let tag_w = params::derive_tag_w(kt, &keyword_id);
+
+        let (result, http_ms) = match server_api::search(
+            &state.latest_st,
+            &hex::encode(dk),
+            state.counter as u64,
+            &tag_w,
+        ) {
             Ok(r) => r,
             Err(_) => return Err(libc::EIO),
         };
+
+        // FSPVDsse aggregate verification
+        let sw = params::derive_sw(ks, &keyword_id);
+        log::debug!(
+            "FSPVDsse search result for '{}': hits={} aggregate_signature_len={}",
+            path,
+            result.path_tokens.len(),
+            result.aggregate_signature.len()
+        );
+
+        // 空の検索結果に対しては集約署名が存在しないため、検証をスキップする。
+        // FSPVDsse では Cloud が何も返さない場合、検証対象がないものとして受理する。
+        if !result.path_tokens.is_empty() {
+            let indices_opt = if result.indices.is_empty() {
+                None
+            } else {
+                Some(result.indices.as_slice())
+            };
+            match verify::compute_individual_messages_with_indices(
+                &result.path_tokens,
+                &sw,
+                state.counter as u64,
+                indices_opt,
+            ) {
+                Ok(msgs) => {
+                    if result.aggregate_signature.is_empty() {
+                        log::error!("FSPVDsse verification failed for '{}': empty aggregate signature (no sig entries found)", path);
+                        return Err(libc::EILSEQ);
+                    }
+                    let msg_refs: Vec<&[u8]> = msgs.iter().map(|m| m.as_slice()).collect();
+                    if let Err(e) = verify::verify_aggregate_signature(
+                        keys::public_key(),
+                        &msg_refs,
+                        &result.aggregate_signature,
+                    ) {
+                        log::error!("FSPVDsse verification failed for '{}': {}", path, e);
+                        return Err(libc::EILSEQ);
+                    }
+                    log::debug!("FSPVDsse verification succeeded for '{}'", path);
+                }
+                Err(e) => {
+                    log::error!("FSPVDsse compute_individual_messages failed for '{}': {}", path, e);
+                    return Err(libc::EIO);
+                }
+            }
+        } else {
+            log::debug!("FSPVDsse search result is empty for '{}'; skipping verification", path);
+        }
 
         let mut names = Vec::new();
         let loop_start = std::time::Instant::now();
@@ -237,7 +295,9 @@ impl MyFS {
         cache_lookup_ms = cache_start.elapsed().as_secs_f64() * 1000.0;
 
         // 2. サーバから ciphertext 一覧を取得
-        let (result, http_ms) = match server_api::search(&state.latest_st, &hex::encode(dk), state.counter as u64) {
+        let (_, kt) = key_manager::get_fspvd_keys();
+        let tag_w = params::derive_tag_w(kt, &keyword_id);
+        let (result, http_ms) = match server_api::search(&state.latest_st, &hex::encode(dk), state.counter as u64, &tag_w) {
             Ok(r) => r,
             Err(_) => return Err(libc::EIO),
         };
@@ -675,7 +735,7 @@ impl Filesystem for MyFS {
 
         let ciphertext = crypto::encrypt(&name);
 
-        let (_keyword_id, ut) = match self.advance_st_and_get_ut(&parent_path) {
+        let (keyword_id, ut) = match self.advance_st_and_get_ut(&parent_path) {
             Ok((kw, ut)) => (kw, ut),
             Err(e) => {
                 log::error!("advance ST failed: {}", e);
@@ -687,7 +747,25 @@ impl Filesystem for MyFS {
         // 親ディレクトリの検索結果キャッシュを無効化
         self.search_cache.remove(&parent_path);
 
-        match server_api::add_index(&ut, &ciphertext) {
+        let i = self
+            .dir_map
+            .get_state(&keyword_id)
+            .map(|s| s.counter as u64)
+            .unwrap_or(1);
+        let path_token = crypto::make_token("oreore-key", &path);
+
+        let (ks, kt) = key_manager::get_fspvd_keys();
+        let sw = params::derive_sw(ks, &keyword_id);
+        let tag_w = params::derive_tag_w(kt, &keyword_id);
+        let (pos, sigma) = sign::sign_entry(
+            keys::secret_key(),
+            &path_token,
+            &sw,
+            &tag_w,
+            i,
+        );
+
+        match server_api::add_index(&ut, &ciphertext, &path_token, i, &pos, &sigma) {
             Ok(_) => {
                 log::debug!("index updated with ut={}", ut);
             }
@@ -703,7 +781,6 @@ impl Filesystem for MyFS {
             log::error!("dir_map save failed: {}", e);
         }
 
-        let path_token = crypto::make_token("oreore-key", &path);
         match server_api::upload(
             &path_token,
             "",
@@ -911,7 +988,7 @@ impl Filesystem for MyFS {
 
         // 親ディレクトリのインデックスに新しいディレクトリ名を登録
         let ciphertext = crypto::encrypt(&name);
-        let (_keyword_id, ut) = match self.advance_st_and_get_ut(&parent_path) {
+        let (keyword_id, ut) = match self.advance_st_and_get_ut(&parent_path) {
             Ok((kw, ut)) => (kw, ut),
             Err(e) => {
                 log::error!("advance ST failed: {}", e);
@@ -923,7 +1000,25 @@ impl Filesystem for MyFS {
         // 親ディレクトリの検索結果キャッシュを無効化
         self.search_cache.remove(&parent_path);
 
-        match server_api::add_index(&ut, &ciphertext) {
+        let i = self
+            .dir_map
+            .get_state(&keyword_id)
+            .map(|s| s.counter as u64)
+            .unwrap_or(1);
+        let path_token = crypto::make_token("oreore-key", &path);
+
+        let (ks, kt) = key_manager::get_fspvd_keys();
+        let sw = params::derive_sw(ks, &keyword_id);
+        let tag_w = params::derive_tag_w(kt, &keyword_id);
+        let (pos, sigma) = sign::sign_entry(
+            keys::secret_key(),
+            &path_token,
+            &sw,
+            &tag_w,
+            i,
+        );
+
+        match server_api::add_index(&ut, &ciphertext, &path_token, i, &pos, &sigma) {
             Ok(_) => {
                 log::debug!("index updated with ut={}", ut);
             }
@@ -939,7 +1034,6 @@ impl Filesystem for MyFS {
             log::error!("dir_map save failed: {}", e);
         }
 
-        let path_token = crypto::make_token("oreore-key", &path);
         match server_api::mkdir(
             &path_token,
             self.ssefs_gid,
@@ -1395,7 +1489,7 @@ impl Filesystem for MyFS {
         //
         let new_ciphertext = crypto::encrypt(&new_name);
 
-        let (_keyword_id, new_ut) = match self.advance_st_and_get_ut(&new_parent_path) {
+        let (new_keyword_id, new_ut) = match self.advance_st_and_get_ut(&new_parent_path) {
             Ok((kw, ut)) => (kw, ut),
             Err(e) => {
                 log::error!("advance ST failed: {}", e);
@@ -1404,7 +1498,23 @@ impl Filesystem for MyFS {
             }
         };
 
-        match server_api::add_index(&new_ut, &new_ciphertext) {
+        let new_i = self.dir_map
+            .get_state(&new_keyword_id)
+            .map(|s| s.counter as u64)
+            .unwrap_or(1);
+        let new_path_token = crypto::make_token("oreore-key", &new_path);
+        let (ks, kt) = key_manager::get_fspvd_keys();
+        let new_sw = params::derive_sw(ks, &new_keyword_id);
+        let new_tag_w = params::derive_tag_w(kt, &new_keyword_id);
+        let (new_pos, new_sigma) = sign::sign_entry(
+            keys::secret_key(),
+            &new_path_token,
+            &new_sw,
+            &new_tag_w,
+            new_i,
+        );
+
+        match server_api::add_index(&new_ut, &new_ciphertext, &new_path_token, new_i, &new_pos, &new_sigma) {
             Ok(_) => {
                 log::debug!("added to new parent index");
             }

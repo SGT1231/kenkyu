@@ -1,9 +1,13 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
-struct AddRequest {
+struct AddIndexRequest {
     ut: String,
     ciphertext: String,
+    path_token: String,
+    i: u64,
+    pos: String,
+    sigma: String,
 }
 
 #[derive(Serialize)]
@@ -22,6 +26,12 @@ struct MkdirRequest {
 #[derive(Deserialize, Debug)]
 pub struct SearchResult {
     pub files: Vec<String>,
+    #[serde(default)]
+    pub path_tokens: Vec<String>,
+    #[serde(default)]
+    pub indices: Vec<u64>,
+    #[serde(default)]
+    pub aggregate_signature: String,
     #[serde(default)]
     pub server_chain_ms: f64,
     #[serde(default)]
@@ -65,6 +75,7 @@ struct SearchRequest {
     st: String,
     dk: String,
     counter: u64,
+    tag_w: String,
 }
 
 #[derive(Serialize)]
@@ -89,11 +100,19 @@ use crate::crypto;
 pub fn add_index(
     ut: &str,
     ciphertext: &str,
+    path_token: &str,
+    i: u64,
+    pos: &[u8; 32],
+    sigma: &str,
 ) -> Result<(), Box<dyn std::error::Error>>
 {
-    let req = AddRequest {
+    let req = AddIndexRequest {
         ut: ut.to_string(),
         ciphertext: ciphertext.to_string(),
+        path_token: path_token.to_string(),
+        i,
+        pos: hex::encode(pos),
+        sigma: sigma.to_string(),
     };
 
     let client = reqwest::blocking::Client::new();
@@ -120,12 +139,14 @@ pub fn search(
     st: &str,
     dk: &str,
     counter: u64,
+    tag_w: &[u8; 32],
 ) -> Result<(SearchResult, f64), Box<dyn std::error::Error>>
 {
     let req = SearchRequest {
         st: st.to_string(),
         dk: dk.to_string(),
         counter,
+        tag_w: hex::encode(tag_w),
     };
 
     let client = reqwest::blocking::Client::new();
