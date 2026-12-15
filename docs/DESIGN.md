@@ -130,10 +130,19 @@ Linuxでは後ろ部分のファイル削除は，ファイルサイズを変更
 ⑩ new_nameをAESで暗号化し，new_parent_tokenと共にadd_index APIを飛ばす<br>
 <font color=green>⑪ サーバ側でindexディレクトリにparent_tokenとciphertextを登録</font><br>
 ⑫ old_pathを**ハッシュ化**してstat APIを飛ばし，ディレクトリかどうか確認<br>
-⑬ old_path，new_pathをそれぞれ**ハッシュ化**して，rename APIを飛ばす<br>
-<font color=green>⑭ サーバ側でfilesディレクトリのold_path_tokenをnew_path_tokenにリネーム．<br>
-　 ディレクトリの場合はindexディレクトリのold_path_tokenもnew_path_tokenにリネーム．</font><br>
-⑮ FUSE側の管理情報（query_to_inode，inode_to_query）をold_pathからnew_pathへ更新．子孫パスも同様に更新．<br>
+⑬ new_pathを**ハッシュ化**してstat APIを飛ばし，移動先に既存オブジェクトが存在するか，存在する場合はディレクトリかどうか確認<br>
+⑭ 移動先に既存オブジェクトがある場合：<br>
+　 ・ファイルどうしの上書き：既存ファイルの index entry（UT）を削除し，files/ 内の実体も削除<br>
+　 ・ディレクトリどうしの上書き：上書き先ディレクトリが空であることを確認後，その index entry と files/ 内の実体を削除．DirMap から new_path の keyword_id/state も削除<br>
+　 ・ファイル→ディレクトリ，ディレクトリ→ファイルの組み合わせはエラー<br>
+⑮ ファイルの場合は old_path，new_path をそれぞれ**ハッシュ化**して rename API を飛ばす<br>
+⑯ ディレクトリの場合は，old_path 以下の全エントリを再帰的に列挙し，子孫から親へ（post-order）の順で各 (old_path_token, new_path_token, is_dir) を一括で batch_rename API に送信する<br>
+<font color=green>⑰ サーバ側で files ディレクトリの old_path_token を new_path_token にリネーム．<br>
+　 ディレクトリの場合は batch_rename ハンドラ内で，ディレクトリ自身と全子孫のトークンを一括でリネームする．<br>
+　 一時領域を用いて，途中失敗時には元のパスへロールバックする．<br>
+　 entries は子孫から親の順で受け取り，一時領域へはその順で，最終目的地へは逆順（親から子孫へ）で移動する．</font><br>
+⑱ FUSE側の管理情報（query_to_inode，inode_to_query）をold_pathからnew_pathへ更新．子孫パスも同様に更新．<br>
+⑲ DirMap の path_to_keyword および ut_cache も dir_map.rename_path で更新し，search_cache を無効化する．<br>
 
 ### server_api.rs
 #### remove_index()
@@ -144,5 +153,12 @@ Linuxでは後ろ部分のファイル削除は，ファイルサイズを変更
 #### rename()
 サーバ側の実データをリネーム<br>
 ① old_path_tokenとnew_path_token，is_dirをサーバへ送信<br>
-<font color=green>② サーバ側でfilesディレクトリのold_path_tokenをnew_path_tokenにos.Rename()<br>
-③ is_dirがtrueの場合，indexディレクトリのold_path_tokenもnew_path_tokenにos.Rename()</font><br>
+<font color=green>② サーバ側でfilesディレクトリのold_path_tokenをnew_path_tokenにos.Rename()</font><br>
+
+#### batch_rename()
+サーバ側の実データを一括リネーム<br>
+① (old_path_token, new_path_token, is_dir) のリストをサーバへ送信<br>
+<font color=green>② 移動元が全て存在し，移動先が全て衝突しないことを検証<br>
+③ 一時ディレクトリを作成し，全entryを一旦一時領域へ移動<br>
+④ 一時領域から最終目的地へ各entryを移動<br>
+⑤ 途中で失敗した場合は，既に移動済みのentryを元のパスへ戻す</font><br>

@@ -72,14 +72,30 @@ pub fn encrypt_bytes(
     STANDARD.encode(result)
 }
 
-pub fn decrypt(
-    file: &str,
-) -> String {
+#[derive(Debug)]
+pub struct CryptoError(String);
 
-    let data = STANDARD.decode(file.trim()).unwrap();
+impl std::fmt::Display for CryptoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for CryptoError {}
+
+pub fn decrypt_bytes(
+    file: &str,
+) -> Result<Vec<u8>, CryptoError> {
+
+    let data = STANDARD.decode(file.trim())
+        .map_err(|e| CryptoError(format!("base64 decode failed: {:?}", e)))?;
 
     if data.is_empty() {
-        return String::new();
+        return Ok(Vec::new());
+    }
+
+    if data.len() < 12 {
+        return Err(CryptoError("ciphertext too short".into()));
     }
 
     let (nonce_bytes, ciphertext) =
@@ -88,7 +104,7 @@ pub fn decrypt(
     let key = key_manager::get_key();
     let cipher =
         Aes256Gcm::new_from_slice(key)
-            .unwrap();
+            .map_err(|e| CryptoError(format!("invalid key: {:?}", e)))?;
 
     let nonce =
         Nonce::from_slice(nonce_bytes);
@@ -98,10 +114,16 @@ pub fn decrypt(
             nonce,
             ciphertext,
         )
-        .unwrap();
+        .map_err(|e| CryptoError(format!("aes-gcm decrypt failed: {:?}", e)))?;
 
-    String::from_utf8(plaintext)
-        .unwrap()
+    Ok(plaintext)
+}
+
+pub fn decrypt(
+    file: &str,
+) -> String {
+    let plaintext = decrypt_bytes(file).expect("decrypt failed");
+    String::from_utf8(plaintext).expect("invalid utf-8")
 }
 
 // --- Forward Privacy (Sophos-style TDP) ---

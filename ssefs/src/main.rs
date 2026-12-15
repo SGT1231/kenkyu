@@ -141,7 +141,10 @@ fn main() {
             search_cache: HashMap::new(),
         },
         mountpoint,
-        &[MountOption::FSName("ssefs".into())],
+        &[
+            MountOption::FSName("ssefs".into()),
+            MountOption::DefaultPermissions,
+        ],
     )
     .unwrap();
 }

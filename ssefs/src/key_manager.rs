@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
+use rand::Rng;
 
 
 // LinuxFUSE プロジェクト直下（Cargo.toml の親ディレクトリ）に鍵を保存
@@ -80,10 +81,6 @@ fn load_key(path: &Path) -> Result<[u8; KEY_SIZE], Box<dyn std::error::Error>> {
     Ok(key)
 }
 
-/// 既存の ssefs と互換性を保つための固定鍵。
-/// 以前は crypto.rs にハードコードされていた。
-const LEGACY_KEY: [u8; KEY_SIZE] = *b"01234567890123456789012345678901";
-
 fn create_key(path: &Path) -> Result<[u8; KEY_SIZE], Box<dyn std::error::Error>> {
     let dir = Path::new(KEY_DIR);
     if !dir.exists() {
@@ -91,9 +88,7 @@ fn create_key(path: &Path) -> Result<[u8; KEY_SIZE], Box<dyn std::error::Error>>
             .map_err(|e| format!("Failed to create directory {}: {}", KEY_DIR, e))?;
     }
 
-    // 既存の暗号化データとの互換性のため、
-    // 初回起動時は以前のハードコード鍵を master.key として保存する。
-    let key = LEGACY_KEY;
+    let key: [u8; KEY_SIZE] = rand::thread_rng().gen();
 
     let mut file = fs::File::create(path)
         .map_err(|e| format!("Failed to create master.key: {}", e))?;

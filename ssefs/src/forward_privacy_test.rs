@@ -3,6 +3,7 @@ mod forward_privacy_tests {
     use crate::crypto;
     use crate::keyword_state::{DirMap, KeywordState};
     use num_bigint_dig::BigUint;
+    use rsa::traits::{PrivateKeyParts, PublicKeyParts};
     use rsa::{RsaPrivateKey, RsaPublicKey};
 
     fn generate_test_key() -> RsaPrivateKey {
@@ -59,16 +60,18 @@ mod forward_privacy_tests {
         }
 
         let mut st_back = st_fwd.clone();
+        // forward_states[i] = ST_{i+1} なので、backward では ST_{i+1}^e = ST_i となり
+        // expected[i] = ST_i と比較する。
+        let mut expected = vec![st.clone()];
+        expected.extend(forward_states.clone());
         for i in (0..4).rev() {
             st_back = st_back.modpow(&e, &n);
             assert_eq!(
-                st_back, forward_states[i],
+                st_back, expected[i],
                 "backward mismatch at step {}",
                 i
             );
         }
-        st_back = st_back.modpow(&e, &n);
-        assert_eq!(st_back, st, "backward did not reach initial ST");
     }
 
     #[test]

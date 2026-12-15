@@ -11,12 +11,14 @@ struct UploadRequest {
     filename: String,
     content: String,
     gid: u32,
+    mode: u32,
 }
 
 #[derive(Serialize)]
 struct MkdirRequest {
     filename: String,
     gid: u32,
+    mode: u32,
 }
 
 #[derive(Deserialize, Debug)]
@@ -82,6 +84,18 @@ struct RenameRequest {
     old_path_token: String,
     new_path_token: String,
     is_dir: bool,
+}
+
+#[derive(Serialize)]
+struct BatchRenameEntry {
+    old_path_token: String,
+    new_path_token: String,
+    is_dir: bool,
+}
+
+#[derive(Serialize)]
+struct BatchRenameRequest {
+    entries: Vec<BatchRenameEntry>,
 }
 
 use crate::crypto;
@@ -192,21 +206,24 @@ pub fn upload(
     filename: &str,
     content: &str,
     gid: u32,
+    mode: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
 
     let req = UploadRequest {
         filename: filename.to_string(),
         content: content.to_string(),
         gid,
+        mode,
     };
 
     let client = reqwest::blocking::Client::new();
 
     log::debug!(
-        "upload filename={} content={:?} gid={}",
+        "upload filename={} content={:?} gid={} mode={:o}",
         filename,
         content,
         gid,
+        mode,
     );
 
     let response = client
@@ -230,19 +247,22 @@ pub fn upload(
 pub fn mkdir(
     filename: &str,
     gid: u32,
+    mode: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
 
     let req = MkdirRequest {
         filename: filename.to_string(),
         gid,
+        mode,
     };
 
     let client = reqwest::blocking::Client::new();
 
     log::debug!(
-        "upload foldername={} gid={}",
+        "upload foldername={} gid={} mode={:o}",
         filename,
         gid,
+        mode,
     );
 
     let response = client
@@ -287,11 +307,9 @@ pub fn download(
     }
 
     let encoded = response.text()?;
-    let plaintext = crypto::decrypt(&encoded);
+    let plaintext = crypto::decrypt_bytes(&encoded)?;
 
-    Ok(
-        plaintext.into_bytes()
-    )
+    Ok(plaintext)
 }
 
 pub fn get_by_ut(
@@ -399,6 +417,46 @@ pub fn rename(
         return Err(
             format!(
                 "rename failed: {}",
+                response.status()
+            )
+            .into(),
+        );
+    }
+
+    Ok(())
+}
+
+pub fn batch_rename(
+    entries: &[(String, String, bool)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+
+    let req_entries: Vec<BatchRenameEntry> = entries
+        .iter()
+        .map(|(old, new, is_dir)| BatchRenameEntry {
+            old_path_token: old.clone(),
+            new_path_token: new.clone(),
+            is_dir: *is_dir,
+        })
+        .collect();
+
+    let req = BatchRenameRequest {
+        entries: req_entries,
+    };
+
+    let client = reqwest::blocking::Client::new();
+
+    let response = client
+        .post("http://192.168.11.8:2226/batch_rename")
+        .json(&req)
+        .send()?;
+
+    if !response.status().is_success() {
+        return Err(
+            format!(
+                "batch_rename failed: {}",
                 response.status()
             )
             .into(),
